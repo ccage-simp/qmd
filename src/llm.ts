@@ -1861,9 +1861,12 @@ export function getDefaultLlamaCpp(): LlamaCpp {
 
 export function getDefaultEmbeddingProvider(): EmbeddingProvider {
   if (!defaultEmbeddingProvider) {
-    defaultEmbeddingProvider = createEmbeddingProvider({
-      localProvider: getDefaultLlamaCpp(),
-    });
+    const providerName = resolveEmbeddingProviderName();
+    defaultEmbeddingProvider = providerName === "llama.cpp"
+      ? createEmbeddingProvider({
+          localProvider: getDefaultLlamaCpp(),
+        })
+      : createEmbeddingProvider();
   }
   return defaultEmbeddingProvider;
 }

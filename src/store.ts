@@ -1162,7 +1162,7 @@ export type Store = {
 
   // Search
   searchFTS: (query: string, limit?: number, collectionName?: string) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: EmbeddingProvider, precomputedEmbedding?: number[]) => Promise<SearchResult[]>;
+  searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: EmbeddingProvider, precomputedEmbedding?: number[], providerOverride?: EmbeddingProvider) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string, intent?: string) => Promise<ExpandedQuery[]>;
@@ -1521,13 +1521,24 @@ export async function generateEmbeddings(
         if (!doc.body.trim()) continue;
 
         const title = extractTitle(doc.body, doc.path);
-        const chunks = await chunkDocumentByTokens(
-          doc.body,
-          undefined, undefined, undefined,
-          doc.path,
-          options?.chunkStrategy,
-          session.signal,
-        );
+        const chunks = embedProvider instanceof LlamaCpp
+          ? await chunkDocumentByTokens(
+              doc.body,
+              undefined, undefined, undefined,
+              doc.path,
+              options?.chunkStrategy,
+              session.signal,
+            )
+          : (await chunkDocumentAsync(
+              doc.body,
+              undefined, undefined, undefined,
+              doc.path,
+              options?.chunkStrategy,
+            )).map(chunk => ({
+              text: chunk.text,
+              pos: chunk.pos,
+              tokens: 0,
+            }));
 
         for (let seq = 0; seq < chunks.length; seq++) {
           batchChunks.push({
@@ -1704,7 +1715,7 @@ export function createStore(dbPath?: string): Store {
 
     // Search
     searchFTS: (query: string, limit?: number, collectionName?: string) => searchFTS(db, query, limit, collectionName),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: EmbeddingProvider, precomputedEmbedding?: number[]) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding),
+    searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: EmbeddingProvider, precomputedEmbedding?: number[], providerOverride?: EmbeddingProvider) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, providerOverride),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string, intent?: string) => expandQuery(query, model, db, intent, store.llm),
@@ -3168,12 +3179,14 @@ export async function searchVec(
   collectionName?: string,
   session?: EmbeddingProvider,
   precomputedEmbedding?: number[],
+  providerOverride?: EmbeddingProvider,
 ): Promise<SearchResult[]> {
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
   if (!tableExists) return [];
 
-  const activeModelKey = getEmbeddingModelKey(session, model);
-  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session);
+  const provider = session ?? providerOverride;
+  const activeModelKey = getEmbeddingModelKey(provider, model);
+  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, providerOverride);
   if (!embedding) return [];
 
   // IMPORTANT: We use a two-step query approach here because sqlite-vec virtual tables
@@ -4372,6 +4385,7 @@ export interface VectorSearchOptions {
   limit?: number;           // default 10
   minScore?: number;        // default 0.3
   intent?: string;          // domain intent hint for disambiguation
+  skipExpand?: boolean;     // skip local query expansion, search only the original query
   hooks?: Pick<SearchHooks, 'onExpand'>;
 }
 
@@ -4403,24 +4417,29 @@ export async function vectorSearchQuery(
   const minScore = options?.minScore ?? 0.3;
   const collection = options?.collection;
   const intent = options?.intent;
+  const skipExpand = options?.skipExpand ?? false;
 
   const hasVectors = !!store.db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`
   ).get();
   if (!hasVectors) return [];
-  const activeEmbedModel = getEmbeddingModelKey(getEmbeddingProvider(store));
+  const embedProvider = getEmbeddingProvider(store);
+  const activeEmbedModel = getEmbeddingModelKey(embedProvider);
 
   // Expand query — filter to vec/hyde only (lex queries target FTS, not vector)
-  const expandStart = Date.now();
-  const allExpanded = await store.expandQuery(query, undefined, intent);
-  const vecExpanded = allExpanded.filter(q => q.type !== 'lex');
-  options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
+  let vecExpanded: ExpandedQuery[] = [];
+  if (!skipExpand) {
+    const expandStart = Date.now();
+    const allExpanded = await store.expandQuery(query, undefined, intent);
+    vecExpanded = allExpanded.filter(q => q.type !== 'lex');
+    options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
+  }
 
   // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
   const allResults = new Map<string, VectorSearchResult>();
   for (const q of queryTexts) {
-    const vecResults = await store.searchVec(q, activeEmbedModel, limit, collection);
+    const vecResults = await store.searchVec(q, activeEmbedModel, limit, collection, undefined, undefined, embedProvider);
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
       if (!existing || r.score > existing.score) {

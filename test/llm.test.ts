@@ -12,16 +12,20 @@ import {
   LlamaCpp,
   OpenAIEmbeddingProvider,
   createEmbeddingProvider,
+  getDefaultEmbeddingProvider,
   getDefaultLlamaCpp,
   disposeDefaultLlamaCpp,
   resolveLlamaGpuMode,
   resolveEmbeddingProviderName,
+  setDefaultEmbeddingProvider,
+  setDefaultLlamaCpp,
   withLLMSession,
   canUnloadLLM,
   SessionReleasedError,
   type RerankDocument,
   type ILLMSession,
 } from "../src/llm.js";
+import * as llmModule from "../src/llm.js";
 
 // =============================================================================
 // Singleton Tests (no model loading required)
@@ -236,6 +240,36 @@ describe("Embedding provider resolution", () => {
       expect(provider).toBeInstanceOf(OpenAIEmbeddingProvider);
       expect(provider.compatibilityKey).toBe("openai:text-embedding-3-small");
     } finally {
+      if (prevProvider === undefined) delete process.env.QMD_EMBED_PROVIDER;
+      else process.env.QMD_EMBED_PROVIDER = prevProvider;
+      if (prevModel === undefined) delete process.env.QMD_EMBED_MODEL;
+      else process.env.QMD_EMBED_MODEL = prevModel;
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
+    }
+  });
+
+  test("getDefaultEmbeddingProvider does not construct LlamaCpp when openai is active", () => {
+    const prevProvider = process.env.QMD_EMBED_PROVIDER;
+    const prevModel = process.env.QMD_EMBED_MODEL;
+    const prevKey = process.env.OPENAI_API_KEY;
+    const llamaSpy = vi.spyOn(llmModule, "getDefaultLlamaCpp");
+
+    try {
+      setDefaultEmbeddingProvider(null);
+      setDefaultLlamaCpp(null);
+      process.env.QMD_EMBED_PROVIDER = "openai";
+      process.env.QMD_EMBED_MODEL = "text-embedding-3-small";
+      process.env.OPENAI_API_KEY = "test-key";
+
+      const provider = getDefaultEmbeddingProvider();
+
+      expect(provider).toBeInstanceOf(OpenAIEmbeddingProvider);
+      expect(llamaSpy).not.toHaveBeenCalled();
+    } finally {
+      llamaSpy.mockRestore();
+      setDefaultEmbeddingProvider(null);
+      setDefaultLlamaCpp(null);
       if (prevProvider === undefined) delete process.env.QMD_EMBED_PROVIDER;
       else process.env.QMD_EMBED_PROVIDER = prevProvider;
       if (prevModel === undefined) delete process.env.QMD_EMBED_MODEL;
