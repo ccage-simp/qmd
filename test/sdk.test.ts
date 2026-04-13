@@ -5,7 +5,7 @@
  * Uses inline config (no YAML files) to verify the SDK works self-contained.
  */
 
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +22,7 @@ import {
   type VectorSearchOptions,
   type ExpandQueryOptions,
 } from "../src/index.js";
-import { setDefaultLlamaCpp } from "../src/llm.js";
+import { LlamaCpp, OpenAIEmbeddingProvider, setDefaultLlamaCpp } from "../src/llm.js";
 
 // =============================================================================
 // Test Helpers
@@ -145,6 +145,65 @@ describe("createStore", () => {
 
     expect(store.dbPath).toBe(dbPath);
     await store.close();
+  });
+  test("uses the local llama.cpp embedding provider by default", async () => {
+    const store = await createStore({
+      dbPath: freshDbPath(),
+      config: {
+        collections: {},
+        models: {
+          embed: "hf:custom/embed-model.gguf",
+        },
+      },
+    });
+
+    expect(store.internal.llm).toBeInstanceOf(LlamaCpp);
+    expect(store.internal.embeddingProvider).toBe(store.internal.llm);
+    expect(store.internal.embeddingProvider?.compatibilityKey).toBe("llama.cpp:hf:custom/embed-model.gguf");
+    await store.close();
+  });
+
+  test("searchVector uses the active OpenAI embedding compatibility key", async () => {
+    const prevProvider = process.env.QMD_EMBED_PROVIDER;
+    const prevKey = process.env.OPENAI_API_KEY;
+    process.env.QMD_EMBED_PROVIDER = "openai";
+    process.env.OPENAI_API_KEY = "test-key";
+
+    try {
+      const store = await createStore({
+        dbPath: freshDbPath(),
+        config: {
+          collections: {},
+          models: {
+            embed: "text-embedding-3-small",
+          },
+        },
+      });
+
+      const searchVec = vi.fn(async () => []);
+      store.internal.searchVec = searchVec as typeof store.internal.searchVec;
+
+      await store.searchVector("authentication");
+
+      expect(store.internal.llm).toBeInstanceOf(LlamaCpp);
+      expect(store.internal.embeddingProvider).toBeInstanceOf(OpenAIEmbeddingProvider);
+      expect(searchVec).toHaveBeenCalledWith(
+        "authentication",
+        "openai:text-embedding-3-small",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        store.internal.embeddingProvider,
+      );
+
+      await store.close();
+    } finally {
+      if (prevProvider === undefined) delete process.env.QMD_EMBED_PROVIDER;
+      else process.env.QMD_EMBED_PROVIDER = prevProvider;
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
+    }
   });
 });
 

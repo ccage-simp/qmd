@@ -515,6 +515,35 @@ Supported model families:
 > since vectors are not cross-compatible between models. The prompt format is
 > automatically adjusted for each model family.
 
+### OpenAI Embedding Provider (Prototype)
+
+QMD can also use OpenAI for embeddings while keeping query expansion and reranking
+on the local GGUF models. Provider selection is env-driven for now.
+
+```sh
+export QMD_EMBED_PROVIDER="openai"
+export OPENAI_API_KEY="sk-..."
+export QMD_EMBED_MODEL="text-embedding-3-small"
+
+# Optional:
+export QMD_OPENAI_BASE_URL="https://api.openai.com/v1"
+export QMD_OPENAI_EMBED_DIMENSIONS="1024"
+export OPENAI_ORG_ID="org_..."
+export OPENAI_PROJECT_ID="proj_..."
+
+qmd embed -f
+```
+
+Notes:
+- `QMD_EMBED_PROVIDER=openai` switches only the embedding path. Reranking and query expansion remain local.
+- `QMD_EMBED_MODEL` should be the OpenAI embedding model name when using the OpenAI provider.
+- `QMD_OPENAI_BASE_URL` overrides the embeddings endpoint base URL. `OPENAI_BASE_URL` is also accepted.
+- `QMD_OPENAI_EMBED_DIMENSIONS` becomes part of the embedding compatibility key, so changing it also requires `qmd embed -f`.
+- Switching provider, model, or dimensions requires a full re-embed because stored vectors are only compatible with the active embedding configuration.
+
+If you use YAML or SDK config, `models.embed` can hold the embedding model string,
+but provider selection still comes from the environment in this prototype.
+
 ## Installation
 
 ```sh

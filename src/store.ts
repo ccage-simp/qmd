@@ -21,10 +21,12 @@ import fastGlob from "fast-glob";
 import {
   LlamaCpp,
   getDefaultLlamaCpp,
+  getDefaultEmbeddingProvider,
   formatQueryForEmbedding,
   formatDocForEmbedding,
   withLLMSessionForLlm,
   type RerankDocument,
+  type EmbeddingProvider,
   type ILLMSession,
 } from "./llm.js";
 import type {
@@ -64,6 +66,38 @@ export const CHUNK_WINDOW_CHARS = CHUNK_WINDOW_TOKENS * 4;  // 800 chars
  */
 function getLlm(store: Store): LlamaCpp {
   return store.llm ?? getDefaultLlamaCpp();
+}
+
+/**
+ * Get the embedding-capable provider for a store.
+ * This is intentionally narrower than getLlm(): callers that only need
+ * embed/embedBatch should not depend on generation or reranking capabilities.
+ */
+function getEmbeddingProvider(store: Store): EmbeddingProvider {
+  return store.embeddingProvider ?? store.llm ?? getDefaultEmbeddingProvider();
+}
+
+/**
+ * Resolve the key stored in vector metadata and used for compatibility checks.
+ * Explicit model overrides win. Otherwise prefer the provider's compatibility
+ * key, falling back to the provider model id or the legacy default.
+ */
+function getEmbeddingModelKey(
+  provider?: Partial<EmbeddingProvider>,
+  explicitModel?: string,
+): string {
+  return explicitModel ?? provider?.compatibilityKey ?? provider?.modelId ?? DEFAULT_EMBED_MODEL;
+}
+
+/**
+ * Resolve the model identifier used for embedding prompt formatting.
+ * This should prefer the provider's actual model id when available.
+ */
+function getEmbeddingFormatModel(
+  provider?: Partial<EmbeddingProvider>,
+  explicitModel?: string,
+): string {
+  return provider?.modelId ?? explicitModel ?? DEFAULT_EMBED_MODEL;
 }
 
 // =============================================================================
@@ -1089,6 +1123,8 @@ export type Store = {
   dbPath: string;
   /** Optional LlamaCpp instance for this store (overrides the global singleton) */
   llm?: LlamaCpp;
+  /** Optional embedding provider for this store (can be remote) */
+  embeddingProvider?: EmbeddingProvider;
   close: () => void;
   ensureVecTable: (dimensions: number) => void;
 
@@ -1126,7 +1162,7 @@ export type Store = {
 
   // Search
   searchFTS: (query: string, limit?: number, collectionName?: string) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: ILLMSession, precomputedEmbedding?: number[]) => Promise<SearchResult[]>;
+  searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: EmbeddingProvider, precomputedEmbedding?: number[], providerOverride?: EmbeddingProvider) => Promise<SearchResult[]>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string, intent?: string) => Promise<ExpandedQuery[]>;
@@ -1341,16 +1377,16 @@ function resolveEmbedOptions(options?: EmbedOptions): Required<Pick<EmbedOptions
   };
 }
 
-function getPendingEmbeddingDocs(db: Database): PendingEmbeddingDoc[] {
+function getPendingEmbeddingDocs(db: Database, model: string): PendingEmbeddingDoc[] {
   return db.prepare(`
     SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
     FROM documents d
     JOIN content c ON d.hash = c.hash
-    LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
+    LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0 AND v.model = ?
     WHERE d.active = 1 AND v.hash IS NULL
     GROUP BY d.hash
     ORDER BY MIN(d.path)
-  `).all() as PendingEmbeddingDoc[];
+  `).all(model) as PendingEmbeddingDoc[];
 }
 
 function buildEmbeddingBatches(
@@ -1401,6 +1437,34 @@ function getEmbeddingDocsForBatch(db: Database, batch: PendingEmbeddingDoc[]): E
   }));
 }
 
+type EmbeddingWorkSession = EmbeddingProvider & Pick<ILLMSession, "isValid" | "signal">;
+
+async function withEmbeddingSession<T>(
+  provider: EmbeddingProvider,
+  fn: (session: EmbeddingWorkSession) => Promise<T>,
+): Promise<T> {
+  if (provider instanceof LlamaCpp) {
+    return withLLMSessionForLlm(provider, fn);
+  }
+
+  const controller = new AbortController();
+  const session: EmbeddingWorkSession = {
+    providerId: provider.providerId,
+    modelId: provider.modelId,
+    compatibilityKey: provider.compatibilityKey,
+    get isValid() { return !controller.signal.aborted; },
+    signal: controller.signal,
+    embed: provider.embed.bind(provider),
+    embedBatch: provider.embedBatch.bind(provider),
+  };
+
+  try {
+    return await fn(session);
+  } finally {
+    controller.abort(new Error("Embedding session released"));
+  }
+}
+
 /**
  * Generate vector embeddings for documents that need them.
  * Pure function — no console output, no db lifecycle management.
@@ -1411,7 +1475,8 @@ export async function generateEmbeddings(
   options?: EmbedOptions
 ): Promise<EmbedResult> {
   const db = store.db;
-  const model = options?.model ?? DEFAULT_EMBED_MODEL;
+  const embedProvider = getEmbeddingProvider(store);
+  const model = getEmbeddingModelKey(embedProvider, options?.model);
   const now = new Date().toISOString();
   const { maxDocsPerBatch, maxBatchBytes } = resolveEmbedOptions(options);
   const encoder = new TextEncoder();
@@ -1420,7 +1485,7 @@ export async function generateEmbeddings(
     clearAllEmbeddings(db);
   }
 
-  const docsToEmbed = getPendingEmbeddingDocs(db);
+  const docsToEmbed = getPendingEmbeddingDocs(db, model);
 
   if (docsToEmbed.length === 0) {
     return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
@@ -1429,12 +1494,10 @@ export async function generateEmbeddings(
   const totalDocs = docsToEmbed.length;
   const startTime = Date.now();
 
-  // Use store's LlamaCpp or global singleton, wrapped in a session
-  const llm = getLlm(store);
-  const embedModelUri = llm.embedModelName;
+  // Use the provider's actual embedding model for prompt formatting.
+  const embedModelUri = getEmbeddingFormatModel(embedProvider, options?.model);
 
-  // Create a session manager for this llm instance
-  const result = await withLLMSessionForLlm(llm, async (session) => {
+  const result = await withEmbeddingSession(embedProvider, async (session) => {
     let chunksEmbedded = 0;
     let errors = 0;
     let bytesProcessed = 0;
@@ -1458,13 +1521,24 @@ export async function generateEmbeddings(
         if (!doc.body.trim()) continue;
 
         const title = extractTitle(doc.body, doc.path);
-        const chunks = await chunkDocumentByTokens(
-          doc.body,
-          undefined, undefined, undefined,
-          doc.path,
-          options?.chunkStrategy,
-          session.signal,
-        );
+        const chunks = embedProvider instanceof LlamaCpp
+          ? await chunkDocumentByTokens(
+              doc.body,
+              undefined, undefined, undefined,
+              doc.path,
+              options?.chunkStrategy,
+              session.signal,
+            )
+          : (await chunkDocumentAsync(
+              doc.body,
+              undefined, undefined, undefined,
+              doc.path,
+              options?.chunkStrategy,
+            )).map(chunk => ({
+              text: chunk.text,
+              pos: chunk.pos,
+              tokens: 0,
+            }));
 
         for (let seq = 0; seq < chunks.length; seq++) {
           batchChunks.push({
@@ -1599,6 +1673,7 @@ export function createStore(dbPath?: string): Store {
   const resolvedPath = dbPath || getDefaultDbPath();
   const db = openDatabase(resolvedPath);
   initializeDatabase(db);
+  const resolveActiveEmbedModel = () => getEmbeddingModelKey(getEmbeddingProvider(store));
 
   const store: Store = {
     db,
@@ -1607,9 +1682,9 @@ export function createStore(dbPath?: string): Store {
     ensureVecTable: (dimensions: number) => ensureVecTableInternal(db, dimensions),
 
     // Index health
-    getHashesNeedingEmbedding: () => getHashesNeedingEmbedding(db),
-    getIndexHealth: () => getIndexHealth(db),
-    getStatus: () => getStatus(db),
+    getHashesNeedingEmbedding: () => getHashesNeedingEmbedding(db, resolveActiveEmbedModel()),
+    getIndexHealth: () => getIndexHealth(db, resolveActiveEmbedModel()),
+    getStatus: () => getStatus(db, resolveActiveEmbedModel()),
 
     // Caching
     getCacheKey,
@@ -1640,7 +1715,7 @@ export function createStore(dbPath?: string): Store {
 
     // Search
     searchFTS: (query: string, limit?: number, collectionName?: string) => searchFTS(db, query, limit, collectionName),
-    searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: ILLMSession, precomputedEmbedding?: number[]) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding),
+    searchVec: (query: string, model: string, limit?: number, collectionName?: string, session?: EmbeddingProvider, precomputedEmbedding?: number[], providerOverride?: EmbeddingProvider) => searchVec(db, query, model, limit, collectionName, session, precomputedEmbedding, providerOverride),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string, intent?: string) => expandQuery(query, model, db, intent, store.llm),
@@ -1667,7 +1742,7 @@ export function createStore(dbPath?: string): Store {
     getActiveDocumentPaths: (collectionName: string) => getActiveDocumentPaths(db, collectionName),
 
     // Vector/embedding operations
-    getHashesForEmbedding: () => getHashesForEmbedding(db),
+    getHashesForEmbedding: () => getHashesForEmbedding(db, resolveActiveEmbedModel()),
     clearAllEmbeddings: () => clearAllEmbeddings(db),
     insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string) => insertEmbedding(db, hash, seq, pos, embedding, model, embeddedAt),
   };
@@ -1868,13 +1943,13 @@ export type IndexStatus = {
 // Index health
 // =============================================================================
 
-export function getHashesNeedingEmbedding(db: Database): number {
+export function getHashesNeedingEmbedding(db: Database, model: string = DEFAULT_EMBED_MODEL): number {
   const result = db.prepare(`
     SELECT COUNT(DISTINCT d.hash) as count
     FROM documents d
-    LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
+    LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0 AND v.model = ?
     WHERE d.active = 1 AND v.hash IS NULL
-  `).get() as { count: number };
+  `).get(model) as { count: number };
   return result.count;
 }
 
@@ -1884,8 +1959,8 @@ export type IndexHealthInfo = {
   daysStale: number | null;
 };
 
-export function getIndexHealth(db: Database): IndexHealthInfo {
-  const needsEmbedding = getHashesNeedingEmbedding(db);
+export function getIndexHealth(db: Database, model: string = DEFAULT_EMBED_MODEL): IndexHealthInfo {
+  const needsEmbedding = getHashesNeedingEmbedding(db, model);
   const totalDocs = (db.prepare(`SELECT COUNT(*) as count FROM documents WHERE active = 1`).get() as { count: number }).count;
 
   const mostRecent = db.prepare(`SELECT MAX(modified_at) as latest FROM documents WHERE active = 1`).get() as { latest: string | null };
@@ -3096,11 +3171,22 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
 // Vector Search
 // =============================================================================
 
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionName?: string, session?: ILLMSession, precomputedEmbedding?: number[]): Promise<SearchResult[]> {
+export async function searchVec(
+  db: Database,
+  query: string,
+  model: string,
+  limit: number = 20,
+  collectionName?: string,
+  session?: EmbeddingProvider,
+  precomputedEmbedding?: number[],
+  providerOverride?: EmbeddingProvider,
+): Promise<SearchResult[]> {
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
   if (!tableExists) return [];
 
-  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session);
+  const provider = session ?? providerOverride;
+  const activeModelKey = getEmbeddingModelKey(provider, model);
+  const embedding = precomputedEmbedding ?? await getEmbedding(query, model, true, session, providerOverride);
   if (!embedding) return [];
 
   // IMPORTANT: We use a two-step query approach here because sqlite-vec virtual tables
@@ -3136,8 +3222,9 @@ export async function searchVec(db: Database, query: string, model: string, limi
     JOIN documents d ON d.hash = cv.hash AND d.active = 1
     JOIN content ON content.hash = d.hash
     WHERE cv.hash || '_' || cv.seq IN (${placeholders})
+      AND cv.model = ?
   `;
-  const params: string[] = [...hashSeqs];
+  const params: string[] = [...hashSeqs, activeModelKey];
 
   if (collectionName) {
     docSql += ` AND d.collection = ?`;
@@ -3186,12 +3273,23 @@ export async function searchVec(db: Database, query: string, model: string, limi
 // Embeddings
 // =============================================================================
 
-async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp): Promise<number[] | null> {
+async function getEmbedding(
+  text: string,
+  model: string,
+  isQuery: boolean,
+  session?: EmbeddingProvider,
+  providerOverride?: EmbeddingProvider,
+): Promise<number[] | null> {
+  const provider = session ?? providerOverride;
+  const formatModel = getEmbeddingFormatModel(provider, model);
+  const modelKey = getEmbeddingModelKey(provider, model);
   // Format text using the appropriate prompt template
-  const formattedText = isQuery ? formatQueryForEmbedding(text, model) : formatDocForEmbedding(text, undefined, model);
+  const formattedText = isQuery
+    ? formatQueryForEmbedding(text, formatModel)
+    : formatDocForEmbedding(text, undefined, formatModel);
   const result = session
-    ? await session.embed(formattedText, { model, isQuery })
-    : await (llmOverride ?? getDefaultLlamaCpp()).embed(formattedText, { model, isQuery });
+    ? await session.embed(formattedText, { model: modelKey, isQuery })
+    : await (providerOverride ?? getDefaultLlamaCpp()).embed(formattedText, { model: modelKey, isQuery });
   return result?.embedding || null;
 }
 
@@ -3199,15 +3297,15 @@ async function getEmbedding(text: string, model: string, isQuery: boolean, sessi
  * Get all unique content hashes that need embeddings (from active documents).
  * Returns hash, document body, and a sample path for display purposes.
  */
-export function getHashesForEmbedding(db: Database): { hash: string; body: string; path: string }[] {
+export function getHashesForEmbedding(db: Database, model: string = DEFAULT_EMBED_MODEL): { hash: string; body: string; path: string }[] {
   return db.prepare(`
     SELECT d.hash, c.doc as body, MIN(d.path) as path
     FROM documents d
     JOIN content c ON d.hash = c.hash
-    LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
+    LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0 AND v.model = ?
     WHERE d.active = 1 AND v.hash IS NULL
     GROUP BY d.hash
-  `).all() as { hash: string; body: string; path: string }[];
+  `).all(model) as { hash: string; body: string; path: string }[];
 }
 
 /**
@@ -3749,7 +3847,7 @@ export function findDocuments(
 // Status
 // =============================================================================
 
-export function getStatus(db: Database): IndexStatus {
+export function getStatus(db: Database, model: string = DEFAULT_EMBED_MODEL): IndexStatus {
   // DB is source of truth for collections — config provides supplementary metadata
   const dbCollections = db.prepare(`
     SELECT
@@ -3784,7 +3882,7 @@ export function getStatus(db: Database): IndexStatus {
   });
 
   const totalDocs = (db.prepare(`SELECT COUNT(*) as c FROM documents WHERE active = 1`).get() as { c: number }).c;
-  const needsEmbedding = getHashesNeedingEmbedding(db);
+  const needsEmbedding = getHashesNeedingEmbedding(db, model);
   const hasVectors = !!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
 
   return {
@@ -4077,6 +4175,7 @@ export async function hybridQuery(
 
   // 3b: Collect all texts that need vector search (original query + vec/hyde expansions)
   if (hasVectors) {
+    const activeEmbedModel = getEmbeddingModelKey(getEmbeddingProvider(store));
     const vecQueries: { text: string; queryType: "original" | "vec" | "hyde" }[] = [
       { text: query, queryType: "original" },
     ];
@@ -4087,11 +4186,11 @@ export async function hybridQuery(
     }
 
     // Batch embed all vector queries in a single call
-    const llm = getLlm(store);
-    const textsToEmbed = vecQueries.map(q => formatQueryForEmbedding(q.text, llm.embedModelName));
+    const embedProvider = getEmbeddingProvider(store);
+    const textsToEmbed = vecQueries.map(q => formatQueryForEmbedding(q.text, embedProvider.modelId));
     hooks?.onEmbedStart?.(textsToEmbed.length);
     const embedStart = Date.now();
-    const embeddings = await llm.embedBatch(textsToEmbed);
+    const embeddings = await embedProvider.embedBatch(textsToEmbed);
     hooks?.onEmbedDone?.(Date.now() - embedStart);
 
     // Run sqlite-vec lookups with pre-computed embeddings
@@ -4100,7 +4199,7 @@ export async function hybridQuery(
       if (!embedding) continue;
 
       const vecResults = await store.searchVec(
-        vecQueries[i]!.text, DEFAULT_EMBED_MODEL, 20, collection,
+        vecQueries[i]!.text, activeEmbedModel, 20, collection,
         undefined, embedding
       );
       if (vecResults.length > 0) {
@@ -4286,6 +4385,7 @@ export interface VectorSearchOptions {
   limit?: number;           // default 10
   minScore?: number;        // default 0.3
   intent?: string;          // domain intent hint for disambiguation
+  skipExpand?: boolean;     // skip local query expansion, search only the original query
   hooks?: Pick<SearchHooks, 'onExpand'>;
 }
 
@@ -4317,23 +4417,29 @@ export async function vectorSearchQuery(
   const minScore = options?.minScore ?? 0.3;
   const collection = options?.collection;
   const intent = options?.intent;
+  const skipExpand = options?.skipExpand ?? false;
 
   const hasVectors = !!store.db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`
   ).get();
   if (!hasVectors) return [];
+  const embedProvider = getEmbeddingProvider(store);
+  const activeEmbedModel = getEmbeddingModelKey(embedProvider);
 
   // Expand query — filter to vec/hyde only (lex queries target FTS, not vector)
-  const expandStart = Date.now();
-  const allExpanded = await store.expandQuery(query, undefined, intent);
-  const vecExpanded = allExpanded.filter(q => q.type !== 'lex');
-  options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
+  let vecExpanded: ExpandedQuery[] = [];
+  if (!skipExpand) {
+    const expandStart = Date.now();
+    const allExpanded = await store.expandQuery(query, undefined, intent);
+    vecExpanded = allExpanded.filter(q => q.type !== 'lex');
+    options?.hooks?.onExpand?.(query, vecExpanded, Date.now() - expandStart);
+  }
 
   // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
   const allResults = new Map<string, VectorSearchResult>();
   for (const q of queryTexts) {
-    const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, limit, collection);
+    const vecResults = await store.searchVec(q, activeEmbedModel, limit, collection, undefined, undefined, embedProvider);
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
       if (!existing || r.score > existing.score) {
@@ -4465,16 +4571,17 @@ export async function structuredSearch(
 
   // Step 2: Batch embed and run vector searches for vec/hyde
   if (hasVectors) {
+    const activeEmbedModel = getEmbeddingModelKey(getEmbeddingProvider(store));
     const vecSearches = searches.filter(
       (s): s is ExpandedQuery & { type: 'vec' | 'hyde' } =>
         s.type === 'vec' || s.type === 'hyde'
     );
     if (vecSearches.length > 0) {
-      const llm = getLlm(store);
-      const textsToEmbed = vecSearches.map(s => formatQueryForEmbedding(s.query, llm.embedModelName));
+      const embedProvider = getEmbeddingProvider(store);
+      const textsToEmbed = vecSearches.map(s => formatQueryForEmbedding(s.query, embedProvider.modelId));
       hooks?.onEmbedStart?.(textsToEmbed.length);
       const embedStart = Date.now();
-      const embeddings = await llm.embedBatch(textsToEmbed);
+      const embeddings = await embedProvider.embedBatch(textsToEmbed);
       hooks?.onEmbedDone?.(Date.now() - embedStart);
 
       for (let i = 0; i < vecSearches.length; i++) {
@@ -4483,7 +4590,7 @@ export async function structuredSearch(
 
         for (const coll of collectionList) {
           const vecResults = await store.searchVec(
-            vecSearches[i]!.query, DEFAULT_EMBED_MODEL, 20, coll,
+            vecSearches[i]!.query, activeEmbedModel, 20, coll,
             undefined, embedding
           );
           if (vecResults.length > 0) {

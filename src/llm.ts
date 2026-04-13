@@ -122,6 +122,8 @@ export type EmbedOptions = {
   title?: string;
 };
 
+export type EmbeddingProviderName = "llama.cpp" | "openai";
+
 /**
  * Options for text generation
  */
@@ -151,11 +153,25 @@ export type LLMSessionOptions = {
 };
 
 /**
- * Session interface for scoped LLM access with lifecycle guarantees
+ * Embedding-specific provider seam.
+ * This lets store/indexing code depend on embedding capabilities without
+ * coupling to generation or reranking details.
  */
-export interface ILLMSession {
+export interface EmbeddingProvider {
+  /** Stable provider identifier (e.g. "llama.cpp", "openai") */
+  readonly providerId: string;
+  /** Provider-specific embedding model identifier */
+  readonly modelId: string;
+  /** Canonical key used to reason about embedding compatibility */
+  readonly compatibilityKey: string;
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
   embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
+}
+
+/**
+ * Session interface for scoped LLM access with lifecycle guarantees
+ */
+export interface ILLMSession extends EmbeddingProvider {
   expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]>;
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
   /** Whether this session is still valid (not released or aborted) */
@@ -207,6 +223,10 @@ export const LFM2_INSTRUCT_MODEL = "hf:LiquidAI/LFM2.5-1.2B-Instruct-GGUF/LFM2.5
 export const DEFAULT_EMBED_MODEL_URI = DEFAULT_EMBED_MODEL;
 export const DEFAULT_RERANK_MODEL_URI = DEFAULT_RERANK_MODEL;
 export const DEFAULT_GENERATE_MODEL_URI = DEFAULT_GENERATE_MODEL;
+export const DEFAULT_OPENAI_EMBED_MODEL = "text-embedding-3-small";
+export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+const DEFAULT_OPENAI_TIMEOUT_MS = 30_000;
+const DEFAULT_OPENAI_MAX_BATCH_SIZE = 128;
 
 // Local model cache directory
 const MODEL_CACHE_DIR = process.env.XDG_CACHE_HOME
@@ -366,12 +386,7 @@ export async function pullModels(
 /**
  * Abstract LLM interface - implement this for different backends
  */
-export interface LLM {
-  /**
-   * Get embeddings for text
-   */
-  embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
-
+export interface LLM extends EmbeddingProvider {
   /**
    * Generate text completion
    */
@@ -398,6 +413,179 @@ export interface LLM {
    * Dispose of resources
    */
   dispose(): Promise<void>;
+}
+
+export type OpenAIEmbeddingProviderConfig = {
+  model?: string;
+  apiKey?: string;
+  baseUrl?: string;
+  organization?: string;
+  project?: string;
+  dimensions?: number;
+  timeoutMs?: number;
+  maxBatchSize?: number;
+};
+
+export type EmbeddingProviderConfig = {
+  provider?: EmbeddingProviderName | string;
+  embedModel?: string;
+  localProvider?: EmbeddingProvider;
+  openai?: OpenAIEmbeddingProviderConfig;
+};
+
+export function resolveEmbeddingProviderName(
+  provider = process.env.QMD_EMBED_PROVIDER,
+): EmbeddingProviderName {
+  const normalized = provider?.trim().toLowerCase() ?? "";
+  if (!normalized) return "llama.cpp";
+  if (normalized === "openai") return "openai";
+  if (normalized === "llama.cpp" || normalized === "llama" || normalized === "local") return "llama.cpp";
+  throw new Error(`Unsupported embedding provider "${provider}". Expected "llama.cpp" or "openai".`);
+}
+
+function resolveOpenAIBaseUrl(baseUrl = process.env.QMD_OPENAI_BASE_URL || process.env.OPENAI_BASE_URL): string {
+  const resolved = baseUrl?.trim() || DEFAULT_OPENAI_BASE_URL;
+  return resolved.replace(/\/+$/, "");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+type OpenAIEmbeddingsResponse = {
+  data: { embedding: number[]; index: number }[];
+  model: string;
+};
+
+export class OpenAIEmbeddingProvider implements EmbeddingProvider {
+  readonly providerId = "openai";
+  readonly modelId: string;
+  readonly compatibilityKey: string;
+
+  private readonly apiKey: string;
+  private readonly baseUrl: string;
+  private readonly organization?: string;
+  private readonly project?: string;
+  private readonly dimensions?: number;
+  private readonly timeoutMs: number;
+  private readonly maxBatchSize: number;
+
+  constructor(config: OpenAIEmbeddingProviderConfig = {}) {
+    this.modelId = config.model || process.env.QMD_EMBED_MODEL || DEFAULT_OPENAI_EMBED_MODEL;
+    this.apiKey = config.apiKey || process.env.OPENAI_API_KEY || "";
+    this.baseUrl = resolveOpenAIBaseUrl(config.baseUrl);
+    this.organization = config.organization || process.env.OPENAI_ORG_ID || process.env.OPENAI_ORGANIZATION;
+    this.project = config.project || process.env.OPENAI_PROJECT_ID || process.env.OPENAI_PROJECT;
+    this.dimensions = config.dimensions ?? (process.env.QMD_OPENAI_EMBED_DIMENSIONS
+      ? Number.parseInt(process.env.QMD_OPENAI_EMBED_DIMENSIONS, 10)
+      : undefined);
+    this.timeoutMs = config.timeoutMs ?? DEFAULT_OPENAI_TIMEOUT_MS;
+    this.maxBatchSize = Math.max(1, config.maxBatchSize ?? DEFAULT_OPENAI_MAX_BATCH_SIZE);
+    this.compatibilityKey = this.dimensions
+      ? `${this.providerId}:${this.modelId}:${this.dimensions}`
+      : `${this.providerId}:${this.modelId}`;
+  }
+
+  private buildHeaders(): HeadersInit {
+    const headers: Record<string, string> = {
+      "Authorization": `Bearer ${this.apiKey}`,
+      "Content-Type": "application/json",
+    };
+    if (this.organization) headers["OpenAI-Organization"] = this.organization;
+    if (this.project) headers["OpenAI-Project"] = this.project;
+    return headers;
+  }
+
+  private async requestEmbeddings(inputs: string[]): Promise<OpenAIEmbeddingsResponse> {
+    if (!this.apiKey) {
+      throw new Error("OPENAI_API_KEY is required when QMD_EMBED_PROVIDER=openai.");
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("OpenAI embeddings request timed out")), this.timeoutMs);
+    try {
+      let lastError: Error | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const response = await fetch(`${this.baseUrl}/embeddings`, {
+            method: "POST",
+            headers: this.buildHeaders(),
+            body: JSON.stringify({
+              input: inputs,
+              model: this.modelId,
+              encoding_format: "float",
+              ...(this.dimensions ? { dimensions: this.dimensions } : {}),
+            }),
+            signal: controller.signal,
+          });
+
+          if (!response.ok) {
+            const text = await response.text();
+            if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+              await sleep(250 * (attempt + 1));
+              continue;
+            }
+            throw new Error(`OpenAI embeddings request failed (${response.status}): ${text}`);
+          }
+
+          return await response.json() as OpenAIEmbeddingsResponse;
+        } catch (error) {
+          lastError = error instanceof Error ? error : new Error(String(error));
+          if (attempt < 2) {
+            await sleep(250 * (attempt + 1));
+            continue;
+          }
+        }
+      }
+      throw lastError ?? new Error("OpenAI embeddings request failed");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
+    const [result] = await this.embedBatch([text], options);
+    return result;
+  }
+
+  async embedBatch(texts: string[], options: EmbedOptions = {}): Promise<(EmbeddingResult | null)[]> {
+    if (texts.length === 0) return [];
+
+    const batches: string[][] = [];
+    for (let i = 0; i < texts.length; i += this.maxBatchSize) {
+      batches.push(texts.slice(i, i + this.maxBatchSize));
+    }
+
+    const results: (EmbeddingResult | null)[] = [];
+    for (const batch of batches) {
+      try {
+        const response = await this.requestEmbeddings(batch);
+        const byIndex = new Map(response.data.map(item => [item.index, item.embedding]));
+        for (let i = 0; i < batch.length; i++) {
+          const embedding = byIndex.get(i);
+          results.push(embedding ? {
+            embedding,
+            model: options.model ?? this.compatibilityKey,
+          } : null);
+        }
+      } catch (error) {
+        console.error("OpenAI embedding batch error:", error);
+        results.push(...batch.map(() => null));
+      }
+    }
+    return results;
+  }
+}
+
+export function createEmbeddingProvider(config: EmbeddingProviderConfig = {}): EmbeddingProvider {
+  const providerName = resolveEmbeddingProviderName(config.provider);
+  if (providerName === "openai") {
+    return new OpenAIEmbeddingProvider({
+      model: config.embedModel,
+      ...config.openai,
+    });
+  }
+  return config.localProvider ?? new LlamaCpp({ embedModel: config.embedModel });
 }
 
 // =============================================================================
@@ -512,6 +700,18 @@ export class LlamaCpp implements LLM {
 
   get embedModelName(): string {
     return this.embedModelUri;
+  }
+
+  get providerId(): string {
+    return "llama.cpp";
+  }
+
+  get modelId(): string {
+    return this.embedModelUri;
+  }
+
+  get compatibilityKey(): string {
+    return `${this.providerId}:${this.modelId}`;
   }
 
   /**
@@ -1497,6 +1697,18 @@ class LLMSession implements ILLMSession {
     return this.abortController.signal;
   }
 
+  get providerId(): string {
+    return this.manager.getLlamaCpp().providerId;
+  }
+
+  get modelId(): string {
+    return this.manager.getLlamaCpp().modelId;
+  }
+
+  get compatibilityKey(): string {
+    return this.manager.getLlamaCpp().compatibilityKey;
+  }
+
   /**
    * Release the session and decrement ref count.
    * Called automatically by withLLMSession when the callback completes.
@@ -1635,6 +1847,7 @@ export function canUnloadLLM(): boolean {
 // =============================================================================
 
 let defaultLlamaCpp: LlamaCpp | null = null;
+let defaultEmbeddingProvider: EmbeddingProvider | null = null;
 
 /**
  * Get the default LlamaCpp instance (creates one if needed)
@@ -1646,11 +1859,30 @@ export function getDefaultLlamaCpp(): LlamaCpp {
   return defaultLlamaCpp;
 }
 
+export function getDefaultEmbeddingProvider(): EmbeddingProvider {
+  if (!defaultEmbeddingProvider) {
+    const providerName = resolveEmbeddingProviderName();
+    defaultEmbeddingProvider = providerName === "llama.cpp"
+      ? createEmbeddingProvider({
+          localProvider: getDefaultLlamaCpp(),
+        })
+      : createEmbeddingProvider();
+  }
+  return defaultEmbeddingProvider;
+}
+
 /**
  * Set a custom default LlamaCpp instance (useful for testing)
  */
 export function setDefaultLlamaCpp(llm: LlamaCpp | null): void {
   defaultLlamaCpp = llm;
+  if (resolveEmbeddingProviderName() === "llama.cpp") {
+    defaultEmbeddingProvider = llm;
+  }
+}
+
+export function setDefaultEmbeddingProvider(provider: EmbeddingProvider | null): void {
+  defaultEmbeddingProvider = provider;
 }
 
 /**
@@ -1661,5 +1893,8 @@ export async function disposeDefaultLlamaCpp(): Promise<void> {
   if (defaultLlamaCpp) {
     await defaultLlamaCpp.dispose();
     defaultLlamaCpp = null;
+  }
+  if (defaultEmbeddingProvider instanceof LlamaCpp) {
+    defaultEmbeddingProvider = null;
   }
 }

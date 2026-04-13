@@ -48,6 +48,7 @@ import {
   syncConfigToDb,
   STRONG_SIGNAL_MIN_SCORE,
   STRONG_SIGNAL_MIN_GAP,
+  DEFAULT_EMBED_MODEL,
   generateEmbeddings,
   type Store,
   type DocumentResult,
@@ -2082,6 +2083,31 @@ describe("Index Status", () => {
     await cleanupTestDb(store);
   });
 
+  test("getHashesNeedingEmbedding uses the active embedding model", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection();
+    store.llm = {
+      providerId: "test",
+      modelId: DEFAULT_EMBED_MODEL,
+      compatibilityKey: DEFAULT_EMBED_MODEL,
+    } as any;
+
+    await insertTestDocument(store.db, collectionName, { name: "doc1", hash: "hash1" });
+    await insertTestDocument(store.db, collectionName, { name: "doc2", hash: "hash2" });
+
+    const now = new Date().toISOString();
+    store.db.prepare(
+      `INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`
+    ).run("hash1", DEFAULT_EMBED_MODEL, now);
+    store.db.prepare(
+      `INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`
+    ).run("hash2", "other-model", now);
+
+    expect(store.getHashesNeedingEmbedding()).toBe(1);
+
+    await cleanupTestDb(store);
+  });
+
   test("getIndexHealth returns health info", async () => {
     const store = await createTestStore();
     const collectionName = await createTestCollection();
@@ -2392,7 +2418,7 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
     // Create vector table and insert a vector
     store.ensureVecTable(768);
     const embedding = Array(768).fill(0).map(() => Math.random());
-    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, 'test', ?)`).run(hash, new Date().toISOString());
+    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`).run(hash, DEFAULT_EMBED_MODEL, new Date().toISOString());
     store.db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`).run(`${hash}_0`, new Float32Array(embedding));
 
     const results = await store.searchVec("test query", "embeddinggemma", 10);
@@ -2428,8 +2454,8 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
     store.ensureVecTable(768);
     const embedding1 = Array(768).fill(0).map(() => Math.random());
     const embedding2 = Array(768).fill(0).map(() => Math.random());
-    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, 'test', ?)`).run(hash1, new Date().toISOString());
-    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, 'test', ?)`).run(hash2, new Date().toISOString());
+    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`).run(hash1, DEFAULT_EMBED_MODEL, new Date().toISOString());
+    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`).run(hash2, DEFAULT_EMBED_MODEL, new Date().toISOString());
     store.db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`).run(`${hash1}_0`, new Float32Array(embedding1));
     store.db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`).run(`${hash2}_0`, new Float32Array(embedding2));
 
@@ -2464,7 +2490,7 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
     // Create vector table and insert a test vector
     store.ensureVecTable(768);
     const embedding = Array(768).fill(0).map(() => Math.random());
-    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, 'test', ?)`).run(hash, new Date().toISOString());
+    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`).run(hash, DEFAULT_EMBED_MODEL, new Date().toISOString());
     store.db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`).run(`${hash}_0`, new Float32Array(embedding));
 
     // This should complete quickly (not hang) due to the two-step fix
@@ -2477,6 +2503,28 @@ describe.skipIf(!!process.env.CI)("LlamaCpp Integration", () => {
     // (the hang bug would cause it to never return at all)
     expect(elapsed).toBeLessThan(5000);
     expect(results.length).toBeGreaterThan(0);
+
+    await cleanupTestDb(store);
+  });
+
+  test("searchVec ignores vectors from an incompatible model", async () => {
+    const store = await createTestStore();
+    const collectionName = await createTestCollection();
+
+    const hash = "wrongmodelhash";
+    await insertTestDocument(store.db, collectionName, {
+      name: "doc1",
+      hash,
+      body: "Some content about testing",
+    });
+
+    store.ensureVecTable(768);
+    const embedding = Array(768).fill(0).map(() => Math.random());
+    store.db.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, embedded_at) VALUES (?, 0, 0, ?, ?)`).run(hash, "other-model", new Date().toISOString());
+    store.db.prepare(`INSERT INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)`).run(`${hash}_0`, new Float32Array(embedding));
+
+    const results = await store.searchVec("test query", DEFAULT_EMBED_MODEL, 10);
+    expect(results).toHaveLength(0);
 
     await cleanupTestDb(store);
   });
