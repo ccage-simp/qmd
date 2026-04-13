@@ -194,6 +194,17 @@ describe("LlamaCpp model resolution (config > env > default)", () => {
   });
 });
 
+describe("LlamaCpp embedding provider seam", () => {
+  test("exposes provider metadata for embeddings", () => {
+    const llm = new LlamaCpp({ embedModel: "hf:config/model.gguf" });
+
+    expect(llm.providerId).toBe("llama.cpp");
+    expect(llm.modelId).toBe("hf:config/model.gguf");
+    expect(llm.compatibilityKey).toBe("llama.cpp:hf:config/model.gguf");
+    expect(llm.embedModelName).toBe("hf:config/model.gguf");
+  });
+});
+
 describe("LlamaCpp embedding truncation", () => {
   test("truncates against the active embedding context limit, not the model train context", async () => {
     const llm = new LlamaCpp({}) as any;
@@ -690,6 +701,9 @@ describe.skipIf(!!process.env.CI)("LLM Session Management", () => {
     test("session provides access to LLM operations", async () => {
       const result = await withLLMSession(async (session) => {
         expect(session.isValid).toBe(true);
+        expect(session.providerId).toBe("llama.cpp");
+        expect(session.modelId).toBe(getDefaultLlamaCpp().embedModelName);
+        expect(session.compatibilityKey).toBe(`llama.cpp:${getDefaultLlamaCpp().embedModelName}`);
         const embedding = await session.embed("test text");
         expect(embedding).not.toBeNull();
         expect(embedding!.embedding.length).toBe(768);

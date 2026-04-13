@@ -151,11 +151,25 @@ export type LLMSessionOptions = {
 };
 
 /**
- * Session interface for scoped LLM access with lifecycle guarantees
+ * Embedding-specific provider seam.
+ * This lets store/indexing code depend on embedding capabilities without
+ * coupling to generation or reranking details.
  */
-export interface ILLMSession {
+export interface EmbeddingProvider {
+  /** Stable provider identifier (e.g. "llama.cpp", "openai") */
+  readonly providerId: string;
+  /** Provider-specific embedding model identifier */
+  readonly modelId: string;
+  /** Canonical key used to reason about embedding compatibility */
+  readonly compatibilityKey: string;
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
   embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
+}
+
+/**
+ * Session interface for scoped LLM access with lifecycle guarantees
+ */
+export interface ILLMSession extends EmbeddingProvider {
   expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]>;
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
   /** Whether this session is still valid (not released or aborted) */
@@ -366,12 +380,7 @@ export async function pullModels(
 /**
  * Abstract LLM interface - implement this for different backends
  */
-export interface LLM {
-  /**
-   * Get embeddings for text
-   */
-  embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
-
+export interface LLM extends EmbeddingProvider {
   /**
    * Generate text completion
    */
@@ -512,6 +521,18 @@ export class LlamaCpp implements LLM {
 
   get embedModelName(): string {
     return this.embedModelUri;
+  }
+
+  get providerId(): string {
+    return "llama.cpp";
+  }
+
+  get modelId(): string {
+    return this.embedModelUri;
+  }
+
+  get compatibilityKey(): string {
+    return `${this.providerId}:${this.modelId}`;
   }
 
   /**
@@ -1495,6 +1516,18 @@ class LLMSession implements ILLMSession {
 
   get signal(): AbortSignal {
     return this.abortController.signal;
+  }
+
+  get providerId(): string {
+    return this.manager.getLlamaCpp().providerId;
+  }
+
+  get modelId(): string {
+    return this.manager.getLlamaCpp().modelId;
+  }
+
+  get compatibilityKey(): string {
+    return this.manager.getLlamaCpp().compatibilityKey;
   }
 
   /**
