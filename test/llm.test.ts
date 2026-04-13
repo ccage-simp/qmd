@@ -281,6 +281,16 @@ describe("Embedding provider resolution", () => {
 });
 
 describe("OpenAIEmbeddingProvider", () => {
+  test("includes dimensions in the compatibility key when configured", () => {
+    const provider = new OpenAIEmbeddingProvider({
+      apiKey: "test-key",
+      model: "text-embedding-3-large",
+      dimensions: 1024,
+    });
+
+    expect(provider.compatibilityKey).toBe("openai:text-embedding-3-large:1024");
+  });
+
   test("batches embeddings through the OpenAI API and preserves order", async () => {
     const fetchMock = vi.fn(async () => ({
       ok: true,
@@ -311,6 +321,25 @@ describe("OpenAIEmbeddingProvider", () => {
     } finally {
       vi.unstubAllGlobals();
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("returns null results and logs when the OpenAI API key is missing", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const prevKey = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+
+    try {
+      const provider = new OpenAIEmbeddingProvider({
+        model: "text-embedding-3-small",
+      });
+
+      await expect(provider.embedBatch(["alpha", "beta"])).resolves.toEqual([null, null]);
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
     }
   });
 });
