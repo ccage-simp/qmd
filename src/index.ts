@@ -66,6 +66,7 @@ import {
 } from "./store.js";
 import {
   LlamaCpp,
+  createEmbeddingProvider,
 } from "./llm.js";
 import {
   setConfigSource,
@@ -375,6 +376,10 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     disposeModelsOnInactivity: true,
   });
   internal.llm = llm;
+  internal.embeddingProvider = createEmbeddingProvider({
+    embedModel: config?.models?.embed,
+    localProvider: llm,
+  });
 
   const store: QMDStore = {
     internal,

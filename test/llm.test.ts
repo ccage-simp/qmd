@@ -10,9 +10,12 @@
 import { describe, test, expect, beforeAll, afterAll, vi } from "vitest";
 import {
   LlamaCpp,
+  OpenAIEmbeddingProvider,
+  createEmbeddingProvider,
   getDefaultLlamaCpp,
   disposeDefaultLlamaCpp,
   resolveLlamaGpuMode,
+  resolveEmbeddingProviderName,
   withLLMSession,
   canUnloadLLM,
   SessionReleasedError,
@@ -202,6 +205,79 @@ describe("LlamaCpp embedding provider seam", () => {
     expect(llm.modelId).toBe("hf:config/model.gguf");
     expect(llm.compatibilityKey).toBe("llama.cpp:hf:config/model.gguf");
     expect(llm.embedModelName).toBe("hf:config/model.gguf");
+  });
+});
+
+describe("Embedding provider resolution", () => {
+  test("uses llama.cpp by default", () => {
+    const prevProvider = process.env.QMD_EMBED_PROVIDER;
+    try {
+      delete process.env.QMD_EMBED_PROVIDER;
+      expect(resolveEmbeddingProviderName()).toBe("llama.cpp");
+    } finally {
+      if (prevProvider === undefined) delete process.env.QMD_EMBED_PROVIDER;
+      else process.env.QMD_EMBED_PROVIDER = prevProvider;
+    }
+  });
+
+  test("uses openai when explicitly configured", () => {
+    expect(resolveEmbeddingProviderName("openai")).toBe("openai");
+  });
+
+  test("createEmbeddingProvider returns OpenAI provider when QMD_EMBED_PROVIDER=openai", () => {
+    const prevProvider = process.env.QMD_EMBED_PROVIDER;
+    const prevModel = process.env.QMD_EMBED_MODEL;
+    const prevKey = process.env.OPENAI_API_KEY;
+    try {
+      process.env.QMD_EMBED_PROVIDER = "openai";
+      process.env.QMD_EMBED_MODEL = "text-embedding-3-small";
+      process.env.OPENAI_API_KEY = "test-key";
+      const provider = createEmbeddingProvider();
+      expect(provider).toBeInstanceOf(OpenAIEmbeddingProvider);
+      expect(provider.compatibilityKey).toBe("openai:text-embedding-3-small");
+    } finally {
+      if (prevProvider === undefined) delete process.env.QMD_EMBED_PROVIDER;
+      else process.env.QMD_EMBED_PROVIDER = prevProvider;
+      if (prevModel === undefined) delete process.env.QMD_EMBED_MODEL;
+      else process.env.QMD_EMBED_MODEL = prevModel;
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
+    }
+  });
+});
+
+describe("OpenAIEmbeddingProvider", () => {
+  test("batches embeddings through the OpenAI API and preserves order", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        data: [
+          { index: 0, embedding: [0.1, 0.2] },
+          { index: 1, embedding: [0.3, 0.4] },
+        ],
+        model: "text-embedding-3-small",
+      }),
+    }));
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", fetchMock as any);
+
+    try {
+      const provider = new OpenAIEmbeddingProvider({
+        apiKey: "test-key",
+        model: "text-embedding-3-small",
+      });
+      const results = await provider.embedBatch(["alpha", "beta"]);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(results).toEqual([
+        { embedding: [0.1, 0.2], model: "openai:text-embedding-3-small" },
+        { embedding: [0.3, 0.4], model: "openai:text-embedding-3-small" },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

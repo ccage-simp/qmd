@@ -21,11 +21,13 @@ import fastGlob from "fast-glob";
 import {
   LlamaCpp,
   getDefaultLlamaCpp,
+  getDefaultEmbeddingProvider,
   formatQueryForEmbedding,
   formatDocForEmbedding,
   withLLMSessionForLlm,
   type RerankDocument,
   type EmbeddingProvider,
+  type ILLMSession,
 } from "./llm.js";
 import type {
   NamedCollection,
@@ -72,7 +74,7 @@ function getLlm(store: Store): LlamaCpp {
  * embed/embedBatch should not depend on generation or reranking capabilities.
  */
 function getEmbeddingProvider(store: Store): EmbeddingProvider {
-  return store.llm ?? getDefaultLlamaCpp();
+  return store.embeddingProvider ?? store.llm ?? getDefaultEmbeddingProvider();
 }
 
 /**
@@ -1121,6 +1123,8 @@ export type Store = {
   dbPath: string;
   /** Optional LlamaCpp instance for this store (overrides the global singleton) */
   llm?: LlamaCpp;
+  /** Optional embedding provider for this store (can be remote) */
+  embeddingProvider?: EmbeddingProvider;
   close: () => void;
   ensureVecTable: (dimensions: number) => void;
 
@@ -1433,6 +1437,34 @@ function getEmbeddingDocsForBatch(db: Database, batch: PendingEmbeddingDoc[]): E
   }));
 }
 
+type EmbeddingWorkSession = EmbeddingProvider & Pick<ILLMSession, "isValid" | "signal">;
+
+async function withEmbeddingSession<T>(
+  provider: EmbeddingProvider,
+  fn: (session: EmbeddingWorkSession) => Promise<T>,
+): Promise<T> {
+  if (provider instanceof LlamaCpp) {
+    return withLLMSessionForLlm(provider, fn);
+  }
+
+  const controller = new AbortController();
+  const session: EmbeddingWorkSession = {
+    providerId: provider.providerId,
+    modelId: provider.modelId,
+    compatibilityKey: provider.compatibilityKey,
+    get isValid() { return !controller.signal.aborted; },
+    signal: controller.signal,
+    embed: provider.embed.bind(provider),
+    embedBatch: provider.embedBatch.bind(provider),
+  };
+
+  try {
+    return await fn(session);
+  } finally {
+    controller.abort(new Error("Embedding session released"));
+  }
+}
+
 /**
  * Generate vector embeddings for documents that need them.
  * Pure function — no console output, no db lifecycle management.
@@ -1462,12 +1494,10 @@ export async function generateEmbeddings(
   const totalDocs = docsToEmbed.length;
   const startTime = Date.now();
 
-  // Use store's LlamaCpp or global singleton, wrapped in a session
-  const llm = getLlm(store);
+  // Use the provider's actual embedding model for prompt formatting.
   const embedModelUri = getEmbeddingFormatModel(embedProvider, options?.model);
 
-  // Create a session manager for this llm instance
-  const result = await withLLMSessionForLlm(llm, async (session) => {
+  const result = await withEmbeddingSession(embedProvider, async (session) => {
     let chunksEmbedded = 0;
     let errors = 0;
     let bytesProcessed = 0;
